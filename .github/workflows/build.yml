@@ -280,6 +280,7 @@ jobs:
           PL_REGISTER_MOD(PortraitMod, gMod);
           EOF
           sed -i 's/"clange_me" CACHE STRING "LeviLauncher mod author"/"Abhi123boss" CACHE STRING "LeviLauncher mod author"/; s/"clange_me"/"portrait_mode"/g; s/"Clange Me Mod"/"Portrait Mode"/; s/"0.1.0"/"0.2.0"/' CMakeLists.txt
+          echo 'target_link_libraries(portrait_mode PRIVATE android)' >> CMakeLists.txt
       - name: Build
         shell: pwsh
         run: ./scripts/package.ps1 -Abi arm64-v8a
