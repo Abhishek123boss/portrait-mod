@@ -1,0 +1,137 @@
+name: Build Portrait Mod
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the mod template
+        run: |
+          git clone https://github.com/QYCottage/levilauncher-android-mod-template .
+          git checkout d7d9cd815a3276b2aa8072765e1a0a1cf9f8d59f
+      - uses: android-actions/setup-android@v3
+      - name: Install tools
+        run: |
+          sdkmanager "platforms;android-28" "ndk;28.2.13676358"
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+      - name: Write mod code
+        run: |
+          cat > src/main.cpp <<'EOF'
+          #include <pl/Mod.hpp>
+
+          #include <atomic>
+          #include <chrono>
+          #include <cstring>
+          #include <jni.h>
+          #include <thread>
+
+          namespace {
+
+          std::atomic<bool> gRunning{false};
+
+          constexpr jint kPortrait = 1; // ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+
+          bool failed(JNIEnv *env) {
+            if (!env->ExceptionCheck()) return false;
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+            return true;
+          }
+
+          bool isGameActivity(JNIEnv *env, jobject activity) {
+            jclass cls = env->GetObjectClass(activity);
+            jclass classCls = env->FindClass("java/lang/Class");
+            jmethodID getName = env->GetMethodID(classCls, "getName", "()Ljava/lang/String;");
+            auto name = static_cast<jstring>(env->CallObjectMethod(cls, getName));
+            if (failed(env) || !name) return false;
+            const char *chars = env->GetStringUTFChars(name, nullptr);
+            bool match = std::strstr(chars, "inecraft") || std::strstr(chars, "mojang");
+            env->ReleaseStringUTFChars(name, chars);
+            return match;
+          }
+
+          void forcePortrait(JNIEnv *env) {
+            jclass threadCls = env->FindClass("android/app/ActivityThread");
+            if (failed(env)) return;
+            jmethodID current = env->GetStaticMethodID(threadCls, "currentActivityThread",
+                                                       "()Landroid/app/ActivityThread;");
+            if (failed(env)) return;
+            jobject thread = env->CallStaticObjectMethod(threadCls, current);
+            if (failed(env) || !thread) return;
+            jfieldID activitiesId = env->GetFieldID(threadCls, "mActivities", "Landroid/util/ArrayMap;");
+            if (failed(env)) return;
+            jobject map = env->GetObjectField(thread, activitiesId);
+            if (!map) return;
+
+            jclass mapCls = env->FindClass("android/util/ArrayMap");
+            jmethodID size = env->GetMethodID(mapCls, "size", "()I");
+            jmethodID valueAt = env->GetMethodID(mapCls, "valueAt", "(I)Ljava/lang/Object;");
+            jint count = env->CallIntMethod(map, size);
+            if (failed(env)) return;
+
+            for (jint i = 0; i < count; ++i) {
+              jobject record = env->CallObjectMethod(map, valueAt, i);
+              if (failed(env) || !record) continue;
+              jclass recordCls = env->GetObjectClass(record);
+              jfieldID activityId = env->GetFieldID(recordCls, "activity", "Landroid/app/Activity;");
+              if (failed(env)) continue;
+              jobject activity = env->GetObjectField(record, activityId);
+              if (!activity || !isGameActivity(env, activity)) continue;
+              jclass activityCls = env->FindClass("android/app/Activity");
+              jmethodID get = env->GetMethodID(activityCls, "getRequestedOrientation", "()I");
+              jmethodID set = env->GetMethodID(activityCls, "setRequestedOrientation", "(I)V");
+              jint orientation = env->CallIntMethod(activity, get);
+              if (failed(env)) continue;
+              if (orientation != kPortrait) {
+                env->CallVoidMethod(activity, set, kPortrait);
+                failed(env);
+              }
+            }
+          }
+
+          void worker(JavaVM *vm) {
+            JNIEnv *env = nullptr;
+            if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+            while (gRunning) {
+              if (env->PushLocalFrame(64) == 0) {
+                forcePortrait(env);
+                env->PopLocalFrame(nullptr);
+              } else {
+                failed(env);
+              }
+              std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+            vm->DetachCurrentThread();
+          }
+
+          class PortraitMod {
+          public:
+            bool load(pl::mod::ModContext &) { return true; }
+
+            bool enable(pl::mod::ModContext &context) {
+              if (!gRunning.exchange(true)) std::thread(worker, context.javaVm()).detach();
+              return true;
+            }
+
+            bool disable() {
+              gRunning = false;
+              return true;
+            }
+          };
+
+          PortraitMod gMod;
+
+          } // namespace
+
+          PL_REGISTER_MOD(PortraitMod, gMod);
+          EOF
+          sed -i 's/"clange_me"/"portrait_mode"/g; s/"Clange Me Mod"/"Portrait Mode"/' CMakeLists.txt
+      - name: Build
+        shell: pwsh
+        run: ./scripts/package.ps1 -Abi arm64-v8a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PortraitMode
+          path: build-arm64-v8a/*.levipack
