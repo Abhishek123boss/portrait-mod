@@ -19,16 +19,25 @@ jobs:
         run: |
           cat > src/main.cpp <<'EOF'
           #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
 
           #include <atomic>
           #include <chrono>
           #include <cstring>
           #include <jni.h>
+          #include <string>
+          #include <string_view>
           #include <thread>
+          #include <android/looper.h>
+          #include <unistd.h>
 
           namespace {
 
           std::atomic<bool> gRunning{false};
+          std::atomic<bool> gSplit{true};
+          std::atomic<int> gHeightPercent{75};
+          JavaVM *gVm = nullptr;
+          int gPipe[2] = {-1, -1};
 
           constexpr jint kPortrait = 1; // ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
 
@@ -49,6 +58,71 @@ jobs:
             bool match = std::strstr(chars, "inecraft") || std::strstr(chars, "mojang");
             env->ReleaseStringUTFChars(name, chars);
             return match;
+          }
+
+          jobject findSurfaceView(JNIEnv *env, jobject view, jclass surfaceCls, jclass groupCls, int depth) {
+            if (!view || depth > 12) return nullptr;
+            if (env->IsInstanceOf(view, surfaceCls)) return view;
+            if (!env->IsInstanceOf(view, groupCls)) return nullptr;
+            jint count = env->CallIntMethod(view, env->GetMethodID(groupCls, "getChildCount", "()I"));
+            jmethodID childAt = env->GetMethodID(groupCls, "getChildAt", "(I)Landroid/view/View;");
+            for (jint i = 0; i < count; ++i) {
+              jobject child = env->CallObjectMethod(view, childAt, i);
+              jobject found = findSurfaceView(env, child, surfaceCls, groupCls, depth + 1);
+              if (found) return found;
+            }
+            return nullptr;
+          }
+
+          // Shrinks the game picture to the top part of the screen.
+          void applyHeight(JNIEnv *env, jobject activity) {
+            jclass activityCls = env->FindClass("android/app/Activity");
+            jobject window = env->CallObjectMethod(
+                activity, env->GetMethodID(activityCls, "getWindow", "()Landroid/view/Window;"));
+            if (failed(env) || !window) return;
+            jclass windowCls = env->FindClass("android/view/Window");
+            jobject decor = env->CallObjectMethod(
+                window, env->GetMethodID(windowCls, "getDecorView", "()Landroid/view/View;"));
+            if (failed(env) || !decor) return;
+
+            // Full screen height, which does not change when the window shrinks.
+            jclass contextCls = env->FindClass("android/content/Context");
+            jobject resources = env->CallObjectMethod(
+                activity, env->GetMethodID(contextCls, "getResources", "()Landroid/content/res/Resources;"));
+            jclass resourcesCls = env->FindClass("android/content/res/Resources");
+            jobject metrics = env->CallObjectMethod(
+                resources, env->GetMethodID(resourcesCls, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;"));
+            jclass metricsCls = env->FindClass("android/util/DisplayMetrics");
+            jint screen = env->GetIntField(metrics, env->GetFieldID(metricsCls, "heightPixels", "I"));
+            if (failed(env) || screen <= 0) return;
+
+            const int percent = gSplit ? gHeightPercent.load() : 100;
+            const jint wanted = percent >= 100 ? -1 : screen * percent / 100; // -1 = MATCH_PARENT
+
+            jclass surfaceCls = env->FindClass("android/view/SurfaceView");
+            jclass groupCls = env->FindClass("android/view/ViewGroup");
+            jobject surface = findSurfaceView(env, decor, surfaceCls, groupCls, 0);
+            if (surface) {
+              jclass viewCls = env->FindClass("android/view/View");
+              jobject params = env->CallObjectMethod(
+                  surface, env->GetMethodID(viewCls, "getLayoutParams", "()Landroid/view/ViewGroup$LayoutParams;"));
+              if (failed(env) || !params) return;
+              jclass paramsCls = env->FindClass("android/view/ViewGroup$LayoutParams");
+              jfieldID height = env->GetFieldID(paramsCls, "height", "I");
+              if (env->GetIntField(params, height) == wanted) return;
+              env->SetIntField(params, height, wanted);
+              env->CallVoidMethod(surface, env->GetMethodID(viewCls, "setLayoutParams",
+                                  "(Landroid/view/ViewGroup$LayoutParams;)V"), params);
+            } else {
+              // No SurfaceView: the game draws on the window itself, so resize the window.
+              jobject attrs = env->CallObjectMethod(
+                  window, env->GetMethodID(windowCls, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;"));
+              jclass paramsCls = env->FindClass("android/view/ViewGroup$LayoutParams");
+              if (env->GetIntField(attrs, env->GetFieldID(paramsCls, "height", "I")) == wanted) return;
+              env->CallVoidMethod(window, env->GetMethodID(windowCls, "setGravity", "(I)V"), 48); // TOP
+              env->CallVoidMethod(window, env->GetMethodID(windowCls, "setLayout", "(II)V"), -1, wanted);
+            }
+            failed(env);
           }
 
           void forcePortrait(JNIEnv *env) {
@@ -87,22 +161,89 @@ jobs:
                 env->CallVoidMethod(activity, set, kPortrait);
                 failed(env);
               }
+              applyHeight(env, activity);
             }
           }
 
-          void worker(JavaVM *vm) {
+          // Called by Android on the UI thread whenever the worker writes to the pipe.
+          int onMainThread(int fd, int, void *) {
+            char byte;
+            if (read(fd, &byte, 1) != 1) return 1;
             JNIEnv *env = nullptr;
-            if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+            if (gVm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) return 1;
+            if (env->PushLocalFrame(128) == 0) {
+              forcePortrait(env);
+              env->PopLocalFrame(nullptr);
+            }
+            failed(env);
+            return 1;
+          }
+
+          bool onUiThread(JNIEnv *env) {
+            jclass looperCls = env->FindClass("android/os/Looper");
+            jobject mine = env->CallStaticObjectMethod(
+                looperCls, env->GetStaticMethodID(looperCls, "myLooper", "()Landroid/os/Looper;"));
+            jobject main = env->CallStaticObjectMethod(
+                looperCls, env->GetStaticMethodID(looperCls, "getMainLooper", "()Landroid/os/Looper;"));
+            return !failed(env) && mine && env->IsSameObject(mine, main);
+          }
+
+          void worker(JavaVM *vm, bool useUiThread) {
+            JNIEnv *env = nullptr;
+            if (!useUiThread && vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
             while (gRunning) {
-              if (env->PushLocalFrame(64) == 0) {
-                forcePortrait(env);
+              if (useUiThread) {
+                const char byte = 1;
+                if (write(gPipe[1], &byte, 1) != 1) break;
+              } else if (env->PushLocalFrame(64) == 0) {
+                forcePortrait(env); // portrait only; resizing needs the UI thread
                 env->PopLocalFrame(nullptr);
-              } else {
-                failed(env);
               }
               std::this_thread::sleep_for(std::chrono::seconds(1));
             }
-            vm->DetachCurrentThread();
+            if (!useUiThread) vm->DetachCurrentThread();
+          }
+
+          void addKey(const std::string &modId, const char *id, const char *name, const char *label,
+                      int keyCode, bool hold) {
+            (void)pl::modmenu::ButtonBuilder(id, name)
+                .moduleId("handheld")
+                .modId(modId)
+                .label(label)
+                .androidKeyCode(keyCode)
+                .behavior(hold ? pl::modmenu::ButtonBehavior::Hold : pl::modmenu::ButtonBehavior::Click)
+                .registerButton();
+          }
+
+          void registerMenu(const std::string &modId) {
+            using pl::modmenu::ConfigType;
+            (void)pl::modmenu::ModuleBuilder("handheld", "Handheld Mode")
+                .description("Game on top, controls below")
+                .modId(modId)
+                .defaultEnabled(true)
+                .config("height", "Game screen height %", ConfigType::SliderInt, "75", "60", "100")
+                .onToggle([](std::string_view, bool enabled) { gSplit = enabled; })
+                .onConfigChanged([](std::string_view, std::string_view key, std::string_view value) {
+                  if (key != "height") return;
+                  int number = 0;
+                  for (char c : value) {
+                    if (c < '0' || c > '9') break;
+                    number = number * 10 + (c - '0');
+                  }
+                  if (number >= 60 && number <= 100) gHeightPercent = number;
+                })
+                .registerModule();
+
+            // Android key codes: KEYCODE_1 is 8.
+            static const char *const ids[] = {"slot1", "slot2", "slot3", "slot4", "slot5",
+                                              "slot6", "slot7", "slot8", "slot9"};
+            static const char *const labels[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9"};
+            for (int i = 0; i < 9; ++i) addKey(modId, ids[i], ids[i], labels[i], 8 + i, false);
+            addKey(modId, "inventory", "Inventory", "INV", 33, false); // E
+            addKey(modId, "jump", "Jump", "JUMP", 62, true);           // Space
+            addKey(modId, "sneak", "Sneak", "SNEAK", 59, true);        // Left Shift
+            addKey(modId, "attack", "Attack (bind to R)", "ATK", 46, true);
+            addKey(modId, "place", "Place (bind to F)", "USE", 34, true);
           }
 
           class PortraitMod {
@@ -110,7 +251,19 @@ jobs:
             bool load(pl::mod::ModContext &) { return true; }
 
             bool enable(pl::mod::ModContext &context) {
-              if (!gRunning.exchange(true)) std::thread(worker, context.javaVm()).detach();
+              if (gRunning.exchange(true)) return true;
+              gVm = context.javaVm();
+              registerMenu(context.id());
+              JNIEnv *env = nullptr;
+              bool useUiThread = false;
+              if (gVm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK &&
+                  onUiThread(env) && pipe(gPipe) == 0) {
+                ALooper *looper = ALooper_forThread();
+                useUiThread = looper && ALooper_addFd(looper, gPipe[0], ALOOPER_POLL_CALLBACK,
+                                                      ALOOPER_EVENT_INPUT, onMainThread, nullptr) == 1;
+              }
+              context.logger().info(useUiThread ? "Split screen active" : "Split screen unavailable");
+              std::thread(worker, gVm, useUiThread).detach();
               return true;
             }
 
@@ -126,7 +279,7 @@ jobs:
 
           PL_REGISTER_MOD(PortraitMod, gMod);
           EOF
-          sed -i 's/"clange_me" CACHE STRING "LeviLauncher mod author"/"Abhi123boss" CACHE STRING "LeviLauncher mod author"/; s/"clange_me"/"portrait_mode"/g; s/"Clange Me Mod"/"Portrait Mode"/' CMakeLists.txt
+          sed -i 's/"clange_me" CACHE STRING "LeviLauncher mod author"/"Abhi123boss" CACHE STRING "LeviLauncher mod author"/; s/"clange_me"/"portrait_mode"/g; s/"Clange Me Mod"/"Portrait Mode"/; s/"0.1.0"/"0.2.0"/' CMakeLists.txt
       - name: Build
         shell: pwsh
         run: ./scripts/package.ps1 -Abi arm64-v8a
