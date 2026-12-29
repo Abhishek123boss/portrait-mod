@@ -10,10 +10,9 @@ jobs:
         run: |
           git clone https://github.com/QYCottage/levilauncher-android-mod-template .
           git checkout d7d9cd815a3276b2aa8072765e1a0a1cf9f8d59f
-      - uses: android-actions/setup-android@v3
       - name: Install tools
         run: |
-          sdkmanager "platforms;android-28" "ndk;28.2.13676358"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-28" "ndk;28.2.13676358"
           sudo apt-get update
           sudo apt-get install -y ninja-build
       - name: Write mod code
